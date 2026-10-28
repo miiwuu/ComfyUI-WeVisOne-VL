@@ -1,0 +1,10 @@
+# ComfyUI-WeVisOne-VL requirements
+#
+# torch / torchvision are provided by ComfyUI -- do NOT re-install them here.
+# WeVisOne-VL is built on Qwen3-VL and needs transformers >= 4.57.0.
+
+transformers>=4.57.0
+accelerate
+huggingface-hub
+numpy
+Pillow

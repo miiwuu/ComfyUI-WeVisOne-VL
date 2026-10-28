@@ -1,0 +1,14 @@
+{
+  "_comment": "复制为 config.json 后按需修改；config.json 已被 .gitignore 忽略，所有字段都可省略。",
+  "model_name": "",
+  "model_root": "",
+  "model_path": "",
+  "device": "auto",
+  "dtype": "bfloat16",
+  "keep_loaded": true,
+  "auto_download": true,
+  "unload_other_models": true,
+  "hf_endpoint": "",
+  "min_pixels": 16384,
+  "max_pixels": 2073600
+}
