@@ -95,6 +95,19 @@ def stack_pil_images(images: Sequence[Image.Image], pad: int = 0) -> torch.Tenso
     return torch.cat(tensors, dim=0)
 
 
+def blank_mask(height: int, width: int) -> torch.Tensor:
+    """A single all-zero ``[1, H, W]`` mask for tasks that decode no masks.
+
+    A ComfyUI ``MASK`` output must always be a tensor: ``Preview Mask`` calls
+    ``mask.reshape(...)`` immediately, so ``None`` raises
+    ``'NoneType' object has no attribute 'reshape'``.  A blank mask keeps the
+    graph valid and previews as a black image.
+    """
+    return torch.zeros(
+        (1, max(1, int(height)), max(1, int(width))), dtype=torch.float32
+    )
+
+
 def stack_mask_arrays(masks: Sequence[np.ndarray]) -> Optional[torch.Tensor]:
     """Stack ``H x W`` float masks into a ``[N, H, W]`` ComfyUI MASK tensor."""
     if not masks:

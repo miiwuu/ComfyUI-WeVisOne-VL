@@ -18,13 +18,14 @@ import torch
 from . import config as plugin_config
 from .bbox import BBox, Instance, expand_and_clip, select_boxes, union_xyxy
 from .image_utils import (
+    blank_mask,
     comfy_image_batch_to_pil,
     draw_annotations,
     stack_mask_arrays,
     stack_pil_images,
 )
 from .parser import format_boxes, parse_response
-from .runtime import ModelHandle
+from .runtime import ModelHandle, free_comfy_models
 
 MODEL_TYPE = "WEVISONE_MODEL"
 INSTANCES_TYPE = "WEVISONE_INSTANCES"
@@ -95,6 +96,15 @@ def _coerce_handle(model: Any) -> ModelHandle:
         keep_loaded=plugin_config.default_keep_loaded(),
         unload_other_models=plugin_config.default_unload_other_models(),
     )
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    """Whether ``exc`` is a CUDA out-of-memory error (torch or cudaMalloc)."""
+    oom_type = getattr(torch.cuda, "OutOfMemoryError", None)
+    if oom_type is not None and isinstance(exc, oom_type):
+        return True
+    text = str(exc).lower()
+    return "out of memory" in text or "allocation on device" in text
 
 
 def _index_instances(instances: Sequence[Instance]) -> None:
@@ -402,8 +412,7 @@ class WeVisOneVLDetect:
                             list(box.scaled_to(pil_image.width, pil_image.height).xyxy)
                             for box in reference_boxes
                         ]
-                    result = engine.predict(
-                        pil_image,
+                    predict_kwargs = dict(
                         task=task,
                         query=query,
                         reference_boxes=reference,
@@ -414,6 +423,19 @@ class WeVisOneVLDetect:
                         top_k=int(top_k),
                         repetition_penalty=float(repetition_penalty),
                     )
+                    try:
+                        result = engine.predict(pil_image, **predict_kwargs)
+                    except Exception as exc:
+                        if not _is_cuda_oom(exc):
+                            raise
+                        # The model is resident; free ComfyUI's idle models
+                        # (e.g. a Qwen/Flux stack) and retry once.
+                        print(
+                            "[WeVisOne-VL] 推理显存不足，先卸载 ComfyUI 其它模型再重试一次："
+                            f"{exc}"
+                        )
+                        free_comfy_models()
+                        result = engine.predict(pil_image, **predict_kwargs)
                     image_masks = result.masks if decode else []
                     parsed = parse_response(
                         result.response,
@@ -452,14 +474,33 @@ class WeVisOneVLDetect:
             f"[WeVisOne-VL] 完成：{len(images)} 张图，共 {len(instances)} 个目标 / "
             f"{len(boxes)} 个框，总耗时 {total:.2f}s。"
         )
-        if decode and not masks:
-            print(f"[WeVisOne-VL] {_EMPTY_MASKS_NOTE}")
+        mask_tensor = stack_mask_arrays(masks)
+        if mask_tensor is None:
+            # A MASK output must never be None: ComfyUI's Preview Mask calls
+            # mask.reshape(...) directly and would raise AttributeError.
+            if images:
+                height, width = images[0].height, images[0].width
+            else:  # empty image batch -> still return a valid tensor
+                height, width = int(image.shape[-3]), int(image.shape[-2])
+            mask_tensor = blank_mask(height, width)
+            if decode:
+                print(f"[WeVisOne-VL] {_EMPTY_MASKS_NOTE}，masks 输出为全 0 空掩码。")
+            elif task in ("segmentation", "matting"):
+                print(
+                    "[WeVisOne-VL] decode_masks 已关闭，masks 输出为全 0 空掩码；"
+                    "需要掩码请把 decode_masks 设为 true。"
+                )
+            else:
+                print(
+                    "[WeVisOne-VL] 当前任务不解码掩码（只有 segmentation / matting 会输出），"
+                    "masks 输出为全 0 空掩码。"
+                )
 
         return (
             instances,
             boxes,
             "\n---\n".join(responses),
-            stack_mask_arrays(masks),
+            mask_tensor,
         )
 
 

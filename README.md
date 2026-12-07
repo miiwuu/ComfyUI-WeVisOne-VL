@@ -245,8 +245,14 @@ Instance(
 
 ### `masks`（`MASK`）
 
-`[N, H, W]` 的 ComfyUI MASK，仅在 `segmentation` / `matting` 且检测到 `<OBJ>` 时输出，否则为 `None`。
-`instances[i].mask_index` 就是它在掩码 batch 中的序号。
+ComfyUI MASK 张量，**永远不是 `None`**（`Preview Mask` 等节点会直接 `reshape`，`None` 会导致
+`'NoneType' object has no attribute 'reshape'`）。
+
+- `segmentation` / `matting` 且检测到 `<OBJ>` 时：`[N, H, W]`，`N` 为掩码数量，尺寸与原图一致；
+- 其它任务，或模型没有输出 `<OBJ>`、`decode_masks=false` 时：输出一张与原图同尺寸的全 0 掩码 `[1, H, W]`，
+  预览为全黑，并在控制台打印提示。
+
+`instances[i].mask_index` 就是它在掩码 batch 中的序号（无掩码时为 `None`）。
 
 ### 合并裁剪输出
 
@@ -257,6 +263,37 @@ Instance(
 扩展规则：**正数向外扩展，负数向内收缩**，最终会裁剪到图像边界内。裁剪区域至少保留 1×1 像素。
 批处理（batch > 1）时，各图裁剪尺寸可能不同，输出会自动补齐到最大尺寸（右下角为黑边）；
 此时 `merged_bbox` 与 `x1..y2` 只对应第一张图。
+
+---
+
+## 显存与卸载
+
+WeVisOne-VL 是插件自己用 HuggingFace transformers 加载的，不在 ComfyUI 的模型管理列表里。
+所以插件做了三层显存管理：
+
+1. **卸载钩子**（`comfy.model_management.unload_all_models`）：
+   ComfyUI 菜单的 **Unload Models** / **Free model and node cache** 会一并释放 WeVisOne-VL，
+   控制台打印 `已卸载 WeVisOne-VL 模型（1 个），释放显存。`；
+2. **挤出钩子**（`comfy.model_management.free_memory`）：
+   加载其它模型时，ComfyUI 会先卸载它自己缓存的模型；如果显存仍然不够，就自动卸载 WeVisOne-VL，
+   打印 `自动卸载 WeVisOne-VL，下次运行会自动重新加载`，新模型不会再因为 WeVisOne 占着 9GB 而 OOM。
+   只在**同一块 GPU** 上才会被挤出。
+3. **自保重试**（主节点内部）：WeVisOne 推理时如果显存不足（例如 Qwen / Flux 还占着显存），
+   会自动卸载 ComfyUI 的空闲模型并**重试一次**，而不是直接抛 `Allocation on device`；
+   重试时会打印 `推理显存不足，先卸载 ComfyUI 其它模型再重试一次`。
+
+前两个钩子都装好时，插件启动日志会打印
+`已挂接显存管理钩子：菜单的 Unload Models / ...；加载其它模型显存不足时会自动挤出 WeVisOne-VL。`
+没看到这行说明当前 ComfyUI 版本没有对应函数，可改用下面的 `keep_loaded=false`。
+更新插件代码后需要**重启 ComfyUI** 才会加载钩子；重启前旧进程仍拿不到这些能力。
+
+模型被卸载后，下次执行主节点会**自动重新加载**（实测 4B 冷启动约 25 秒）。因此：
+
+- 修改加载器参数（模型 / dtype / `max_pixels` / attention 等）会先释放旧模型再加载新的，不会同时占两份显存；
+
+- 想彻底避免来回重载，可以把 `keep_loaded` 保持开启，只在需要给别的模型腾地方时点 **Unload Models**；
+- 显存紧张 / 多模型混用时，把 `keep_loaded` 关掉最简单：每次推理结束立即释放，代价是每次都重新加载；
+- **Free model and node cache** 还会清空 ComfyUI 的节点缓存，下一次运行会全部重算；只想释放模型显存时用 **Unload Models**。
 
 ---
 
@@ -279,6 +316,7 @@ Instance(
 - 换用 `model_name = WeVisOne-VL-2B`；
 - 把 `unload_other_models` 设为 `true`；
 - 或把 `keep_loaded` 设为 `false`，执行完立即释放；
+- 插件会在其它模型显存不足时自动被挤出（见「显存与卸载」），一般不需要手动处理；
 - 或降低 `max_pixels`（例如 `1024*32*32`）；
 - 与 SDXL / 视频模型同工作流时，尽量把 WeVisOne 放在它们之前执行，或分两次运行。
 
@@ -294,6 +332,11 @@ Windows 控制台编码问题，不影响功能。可在启动 ComfyUI 前执行
 - 先用 `draw boxes` 预览确认框的位置；
 - 如果图案极小，可先裁出商品局部再识别，或提高输入图分辨率；
 - `task=segmentation` 通常比纯检测更聚焦，但更慢。
+
+**7. 接 `Preview Mask` 报 `'NoneType' object has no attribute 'reshape'`**
+旧版本主节点在没有掩码时把 `masks` 输出成了 `None`，而 ComfyUI 的 Preview Mask 会直接对它 `reshape`。
+当前版本在没有掩码时改为输出全 0 空掩码（预览全黑），不会再报这个错。若预览一直是全黑，说明本次没有解码出掩码：
+确认 `task` 是 `segmentation` 或 `matting`（只有这两个任务会解码掩码），并保持 `decode_masks` 开启。
 
 ---
 
@@ -349,6 +392,10 @@ ComfyUI-WeVisOne-VL/
 └── tests/
     ├── test_bbox.py
     ├── test_config.py
+    ├── test_evict.py
+    ├── test_nodes_masks.py
+    ├── test_oom_retry.py
     ├── test_parser.py
+    ├── test_unload.py
     └── test_vendor.py
 ```
