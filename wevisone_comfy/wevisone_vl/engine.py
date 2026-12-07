@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import gc
 import os
 import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 from PIL import Image
@@ -99,6 +100,44 @@ def _auto_device() -> torch.device:
     if npu is not None and npu.is_available():
         return torch.device("npu:0")
     return torch.device("cpu")
+
+
+# Local patch (ComfyUI plugin): adaptive mask-decoding batches.  The upstream
+# fixed batch of 16 OOMs on 16 GB cards when a matting prompt yields many masks.
+def _decode_masks_in_batches(
+    count: int,
+    batch_size: int,
+    run_batch: "Callable[[int, int], list[np.ndarray]]",
+) -> "tuple[list[np.ndarray], int]":
+    """Run ``run_batch(start, end)`` in OOM-adaptive batches.
+
+    The full-canvas FP32 alpha cascade needs roughly 1.3-1.8 GB per mask at
+    900x1200, so the fixed default batch of 16 OOMs on 16 GB cards whenever the
+    model emits more than ~4 masks.  Halve the batch on CUDA OOM and retry the
+    same chunk; the reduced size is kept for the remaining chunks.
+    """
+    masks: list[np.ndarray] = []
+    size = max(1, int(batch_size))
+    start = 0
+    while start < count:
+        end = min(count, start + size)
+        try:
+            masks.extend(run_batch(start, end))
+        except torch.cuda.OutOfMemoryError:
+            if size <= 1:
+                raise
+            new_size = max(1, size // 2)
+            print(
+                f"[WeVisOne-VL] 掩码解码显存不足，批大小 {size} -> {new_size}，重试。",
+                flush=True,
+            )
+            size = new_size
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            continue
+        start = end
+    return masks, size
 
 
 class WeVisOneVL:
@@ -503,8 +542,9 @@ class WeVisOneVL:
         boxes_tensor = torch.tensor(boxes[:count], device=self.device, dtype=self.dtype)
         t_seg = t_seg[:count].to(self.device, dtype=self.dtype)
         masks: list[np.ndarray] = []
-        for start in range(0, count, self.decoder_batch_size):
-            end = min(count, start + self.decoder_batch_size)
+        batch_size = max(1, int(self.decoder_batch_size))
+
+        def run_batch(start: int, end: int) -> list[np.ndarray]:
             output = self.mask_decoder(
                 image=cnn_image,
                 visual_features_2d=visual_maps,
@@ -512,7 +552,17 @@ class WeVisOneVL:
                 boxes01=boxes_tensor[start:end],
                 grid_hw=grid_hw,
             )
-            masks.extend(self._masks_from_logits(output["mask_logits"], image.height, image.width))
+            return self._masks_from_logits(
+                output["mask_logits"], image.height, image.width
+            )
+
+        if count:
+            print(
+                f"[WeVisOne-VL] 解码掩码：{count} 个（batch={batch_size}）",
+                flush=True,
+            )
+        masks, batch_size = _decode_masks_in_batches(count, batch_size, run_batch)
+        self.decoder_batch_size = batch_size
         return boxes[:count], masks
 
     def predict(

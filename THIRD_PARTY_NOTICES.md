@@ -15,6 +15,10 @@ Only the modules required for inference are vendored. The ComfyUI node code in
 `wevisone_comfy/` (outside `wevisone_vl/`) is a separate work and is covered by
 the repository root `LICENSE`.
 
+Local modification: `wevisone_comfy/wevisone_vl/engine.py` adds an OOM-adaptive
+mask-decoding batch loop (`_decode_masks_in_batches`) so matting/segmentation
+with many masks no longer crashes on 16 GB cards.
+
 ## Model weights
 
 The model checkpoints downloaded from HuggingFace

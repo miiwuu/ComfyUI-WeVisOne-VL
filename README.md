@@ -282,6 +282,12 @@ WeVisOne-VL 是插件自己用 HuggingFace transformers 加载的，不在 Comfy
    会自动卸载 ComfyUI 的空闲模型并**重试一次**，而不是直接抛 `Allocation on device`；
    重试时会打印 `推理显存不足，先卸载 ComfyUI 其它模型再重试一次`。
 
+另外，`segmentation` / `matting` 的掩码解码会**按显存自适应批大小**：默认一批 16 个，
+OOM 时自动减半（16→8→4→2→1）并重试同一个 chunk，控制台会打印
+`掩码解码显存不足，批大小 16 -> 8，重试`，正常时打印 `解码掩码：N 个（batch=...）`。
+实测 900×1200 下每张掩码的 fp32 全图级联峰值约 1.3–1.8GB，16GB 卡上同时只能放 1–4 个，
+所以掩码很多时会自动降批、速度变慢，但不会再直接 OOM。
+
 前两个钩子都装好时，插件启动日志会打印
 `已挂接显存管理钩子：菜单的 Unload Models / ...；加载其它模型显存不足时会自动挤出 WeVisOne-VL。`
 没看到这行说明当前 ComfyUI 版本没有对应函数，可改用下面的 `keep_loaded=false`。
@@ -317,6 +323,8 @@ WeVisOne-VL 是插件自己用 HuggingFace transformers 加载的，不在 Comfy
 - 把 `unload_other_models` 设为 `true`；
 - 或把 `keep_loaded` 设为 `false`，执行完立即释放；
 - 插件会在其它模型显存不足时自动被挤出（见「显存与卸载」），一般不需要手动处理；
+- `segmentation` / `matting` 的掩码数量多时会自动降批，只是变慢；如果单张掩码都放不下，
+  减少 prompt 里的类别数量或降低 `max_pixels`；
 - 或降低 `max_pixels`（例如 `1024*32*32`）；
 - 与 SDXL / 视频模型同工作流时，尽量把 WeVisOne 放在它们之前执行，或分两次运行。
 
@@ -393,6 +401,7 @@ ComfyUI-WeVisOne-VL/
     ├── test_bbox.py
     ├── test_config.py
     ├── test_evict.py
+    ├── test_mask_batch.py
     ├── test_nodes_masks.py
     ├── test_oom_retry.py
     ├── test_parser.py
